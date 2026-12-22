@@ -1,0 +1,8 @@
+*
+!backend.py
+!Dockerfile
+!requirements-deploy.txt
+!data/
+!data/config_backend.py
+!outputs/
+!outputs/best_model_fold*.pt
