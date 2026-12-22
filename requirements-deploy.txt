@@ -1,0 +1,9 @@
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+python-multipart>=0.0.9,<1.0.0
+numpy>=1.24.0,<2.3.0
+pillow>=10.0.0,<12.0.0
+pydicom>=2.4.0,<4.0.0
+nibabel>=5.2.0,<6.0.0
+torch>=2.1.0,<3.0.0
+torchvision>=0.16.0,<1.0.0
