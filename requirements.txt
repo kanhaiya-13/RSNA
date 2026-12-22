@@ -2,13 +2,20 @@
 # Install with: pip install -r requirements.txt
 
 # Deep learning
-torch>=2.1.0          # torch.compile + CUDA 12 support
-torchvision>=0.16.0
+torch==2.10.0
+torchvision==0.25.0
 
-# Data science
-numpy>=1.24.0
-pandas>=2.0.0
-scikit-learn>=1.3.0   # GroupKFold, roc_auc_score
+# Data science & DICOM preprocessing
+numpy==2.4.2
+opencv-python-headless==5.1.0.95
+pydicom==3.0.2
+pylibjpeg==2.1.0
+pylibjpeg-libjpeg==2.5.0
+pylibjpeg-openjpeg==2.6.0
+Pillow==12.3.0
+scipy==1.18.1
+pandas==3.0.1
+scikit-learn>=1.3.0
 
 # Utilities
-tqdm>=4.66.0          # progress bars
+tqdm==4.67.3
