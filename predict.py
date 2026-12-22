@@ -277,6 +277,46 @@ def run_study_inference(
     return study_probs, primary_slice_probs, primary_slice_indices, primary_real_depth
 
 
+def predict_study(
+    input_path: str,
+    outputs_dir: Path,
+    models: list[KneeClassifier] | None = None,
+) -> dict:
+    """Run end-to-end study inference and return the structured JSON-serializable result."""
+    loaded_models = models if models is not None else load_ensemble(outputs_dir)
+    volumes_by_series, real_depth_by_series = load_study_series(input_path)
+    study_probs, slice_probs, slice_indices, primary_real_depth = run_study_inference(
+        loaded_models, volumes_by_series, real_depth_by_series
+    )
+
+    findings_result = []
+    for idx, name in enumerate(ALL_FINDINGS):
+        prob = float(study_probs[idx])
+        s_scores = [round(float(x), 6) for x in slice_probs[:, idx]]
+        best_pos = int(np.argmax(s_scores))
+        peak_slice = int(slice_indices[best_pos])
+
+        findings_result.append({
+            "findingId": f"upload-f{idx}",
+            "findingName": name,
+            "probability": round(prob, 4),
+            "confidenceTier": getConfidenceTier(name, prob),
+            "modelReliabilityTier": findingReliability[name]["tier"],
+            "peakSliceIndex": peak_slice,
+            "sliceScores": s_scores,
+            "sliceIndices": slice_indices,
+        })
+
+    return {
+        "success": True,
+        "num_series": len(volumes_by_series),
+        "series_uids": sorted(volumes_by_series.keys()),
+        "num_slices": primary_real_depth,
+        "findings": findings_result,
+        "model": "ResNet-34 5-Fold Ensemble (PyTorch)",
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Predict knee abnormality probabilities using trained ensemble")
     parser.add_argument("--input", type=str, required=True, help="Input study .zip, DICOM directory, or .npz file")
@@ -284,38 +324,7 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        models = load_ensemble(Path(args.outputs_dir))
-        volumes_by_series, real_depth_by_series = load_study_series(args.input)
-        study_probs, slice_probs, slice_indices, primary_real_depth = run_study_inference(
-            models, volumes_by_series, real_depth_by_series
-        )
-
-        findings_result = []
-        for idx, name in enumerate(ALL_FINDINGS):
-            prob = float(study_probs[idx])
-            s_scores = [round(float(x), 6) for x in slice_probs[:, idx]]
-            best_pos = int(np.argmax(s_scores))
-            peak_slice = int(slice_indices[best_pos])
-
-            findings_result.append({
-                "findingId": f"upload-f{idx}",
-                "findingName": name,
-                "probability": round(prob, 4),
-                "confidenceTier": getConfidenceTier(name, prob),
-                "modelReliabilityTier": findingReliability[name]["tier"],
-                "peakSliceIndex": peak_slice,
-                "sliceScores": s_scores,
-                "sliceIndices": slice_indices,
-            })
-
-        result = {
-            "success": True,
-            "num_series": len(volumes_by_series),
-            "series_uids": sorted(volumes_by_series.keys()),
-            "num_slices": primary_real_depth,
-            "findings": findings_result,
-            "model": "ResNet-34 5-Fold Ensemble (PyTorch)",
-        }
+        result = predict_study(args.input, Path(args.outputs_dir))
         print(json.dumps(result))
 
     except Exception as e:
