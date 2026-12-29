@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +17,8 @@ DEFAULT_OUTPUTS_DIR = Path(os.getenv("OUTPUTS_DIR", str(BASE_DIR / "outputs")))
 API_KEY = os.getenv("API_KEY", "").strip()
 MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB
 
+_model_lock = threading.Lock()
+
 
 def _safe_filename(filename: str | None) -> str:
     """Sanitize an uploaded filename to a safe basename."""
@@ -24,10 +27,37 @@ def _safe_filename(filename: str | None) -> str:
     return cleaned or "upload.bin"
 
 
+def _load_models_into_state(app: FastAPI) -> None:
+    """Load the 5-fold PyTorch ensemble once under a lock."""
+    with _model_lock:
+        if getattr(app.state, "models", None) is not None:
+            return
+        try:
+            app.state.model_error = None
+            app.state.models = load_ensemble(DEFAULT_OUTPUTS_DIR)
+        except Exception as exc:
+            app.state.model_error = str(exc)
+            raise
+        finally:
+            app.state.models_loading = False
+
+
+def _get_models(app: FastAPI):
+    """Return loaded models, waiting for background load (or loading on demand) if needed."""
+    models = getattr(app.state, "models", None)
+    if models is not None:
+        return models
+    _load_models_into_state(app)
+    return app.state.models
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load the 5-fold PyTorch ensemble once on container startup."""
-    app.state.models = load_ensemble(DEFAULT_OUTPUTS_DIR)
+    """Start loading the 5-fold ensemble in the background so $PORT binds immediately."""
+    app.state.models = None
+    app.state.model_error = None
+    app.state.models_loading = True
+    threading.Thread(target=_load_models_into_state, args=(app,), daemon=True).start()
     yield
     app.state.models = None
 
@@ -54,7 +84,12 @@ app.add_middleware(
 def health() -> dict:
     """Health check endpoint for Cloud Run readiness."""
     models = getattr(app.state, "models", None) or []
-    return {"status": "ok", "models_loaded": len(models)}
+    return {
+        "status": "ok",
+        "models_loaded": len(models),
+        "loading": bool(getattr(app.state, "models_loading", False)),
+        "error": getattr(app.state, "model_error", None),
+    }
 
 
 @app.post("/predict")
@@ -101,10 +136,11 @@ async def predict(
             raise HTTPException(status_code=400, detail="Uploaded files are empty.")
 
         try:
+            models = _get_models(app)
             return predict_study(
                 str(target_input),
                 DEFAULT_OUTPUTS_DIR,
-                models=app.state.models,
+                models=models,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
