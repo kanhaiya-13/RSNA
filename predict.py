@@ -116,7 +116,40 @@ def _read_dicom_bytes(raw_bytes: bytes, label: str) -> pydicom.Dataset:
         raise ValueError(f"Invalid or corrupt DICOM file '{label}': {exc}") from exc
 
 
-def load_study_series(input_path: str) -> tuple[dict[str, np.ndarray], dict[str, int]]:
+def _infer_plane_from_dataset(ds: pydicom.Dataset) -> str | None:
+    """Infer MRI acquisition plane ('sagittal', 'coronal', 'axial') from DICOM metadata."""
+    iop = getattr(ds, "ImageOrientationPatient", None)
+    if iop is not None and len(iop) == 6:
+        try:
+            row = np.array([float(iop[0]), float(iop[1]), float(iop[2])])
+            col = np.array([float(iop[3]), float(iop[4]), float(iop[5])])
+            normal = np.abs(np.cross(row, col))
+            axis = int(np.argmax(normal))
+            if axis == 0:
+                return "sagittal"
+            if axis == 1:
+                return "coronal"
+            return "axial"
+        except Exception:
+            pass
+    desc = str(getattr(ds, "SeriesDescription", "")).lower()
+    if "sag" in desc:
+        return "sagittal"
+    if "cor" in desc:
+        return "coronal"
+    if "ax" in desc:
+        return "axial"
+    return None
+
+
+def load_study_series(
+    input_path: str,
+) -> tuple[
+    dict[str, np.ndarray],
+    dict[str, int],
+    dict[str, list[str]],
+    dict[str, dict[str, str | None]],
+]:
     """
     Load a study (.zip, directory of DICOMs, or single .npz) into memory,
     group DICOMs by SeriesInstanceUID, and preprocess each series via the
@@ -126,6 +159,8 @@ def load_study_series(input_path: str) -> tuple[dict[str, np.ndarray], dict[str,
     -------
     volumes_by_series : dict[series_uid -> (24, 224, 224) uint8 ndarray]
     real_depth_by_series : dict[series_uid -> int number of real DICOM slices]
+    sop_uids_by_series : dict[series_uid -> list[str] SOPInstanceUIDs sorted by InstanceNumber]
+    series_meta : dict[series_uid -> {"description": str, "plane": str | None}]
     """
     p = Path(input_path)
     if not p.exists():
@@ -137,7 +172,13 @@ def load_study_series(input_path: str) -> tuple[dict[str, np.ndarray], dict[str,
         if arr.ndim != 3 or arr.shape[0] < 1:
             raise ValueError(f"Invalid .npz volume shape: {arr.shape}")
         suid = p.stem
-        return {suid: arr.astype(np.uint8)}, {suid: int(arr.shape[0])}
+        depth = int(arr.shape[0])
+        return (
+            {suid: arr.astype(np.uint8)},
+            {suid: depth},
+            {suid: [f"{suid}.{i}" for i in range(depth)]},
+            {suid: {"description": suid, "plane": None}},
+        )
 
     datasets_by_series: dict[str, list[pydicom.Dataset]] = defaultdict(list)
 
@@ -197,6 +238,8 @@ def load_study_series(input_path: str) -> tuple[dict[str, np.ndarray], dict[str,
 
     volumes_by_series: dict[str, np.ndarray] = {}
     real_depth_by_series: dict[str, int] = {}
+    sop_uids_by_series: dict[str, list[str]] = {}
+    series_meta: dict[str, dict[str, str | None]] = {}
 
     for suid in sorted(datasets_by_series.keys()):
         ds_list = datasets_by_series[suid]
@@ -204,10 +247,22 @@ def load_study_series(input_path: str) -> tuple[dict[str, np.ndarray], dict[str,
             vol_uint8 = preprocess_dicom_series(ds_list)
         except Exception as exc:
             raise ValueError(f"Series {suid} rejected: {exc}") from exc
-        volumes_by_series[suid] = vol_uint8
-        real_depth_by_series[suid] = len(ds_list)
 
-    return volumes_by_series, real_depth_by_series
+        sorted_ds = sorted(ds_list, key=lambda d: int(getattr(d, "InstanceNumber")))
+        sop_uids = [
+            str(getattr(d, "SOPInstanceUID", "")).strip() or f"{suid}.{idx}"
+            for idx, d in enumerate(sorted_ds)
+        ]
+
+        volumes_by_series[suid] = vol_uint8
+        real_depth_by_series[suid] = len(sorted_ds)
+        sop_uids_by_series[suid] = sop_uids
+        series_meta[suid] = {
+            "description": str(getattr(sorted_ds[0], "SeriesDescription", "")).strip(),
+            "plane": _infer_plane_from_dataset(sorted_ds[0]),
+        }
+
+    return volumes_by_series, real_depth_by_series, sop_uids_by_series, series_meta
 
 
 def run_series_inference(
@@ -253,28 +308,23 @@ def run_study_inference(
     models: list[KneeClassifier],
     volumes_by_series: dict[str, np.ndarray],
     real_depth_by_series: dict[str, int],
-) -> tuple[np.ndarray, np.ndarray, list[int], int]:
+) -> tuple[np.ndarray, dict[str, tuple[np.ndarray, np.ndarray, list[int]]]]:
     """
     Run inference on every series in the study and mean-pool series sigmoid
     probabilities per study (matching diagnose_fold0.py / baseline_oof_study.csv).
     """
     series_probs_list = []
-    primary_slice_probs = None
-    primary_slice_indices = None
-    primary_real_depth = 0
+    per_series_outputs: dict[str, tuple[np.ndarray, np.ndarray, list[int]]] = {}
 
     for suid in sorted(volumes_by_series.keys()):
         s_probs, s_slice_probs, s_slice_idxs = run_series_inference(
             models, volumes_by_series[suid], real_depth_by_series[suid]
         )
         series_probs_list.append(s_probs)
-        if primary_slice_probs is None:
-            primary_slice_probs = s_slice_probs
-            primary_slice_indices = s_slice_idxs
-            primary_real_depth = real_depth_by_series[suid]
+        per_series_outputs[suid] = (s_probs, s_slice_probs, s_slice_idxs)
 
     study_probs = np.mean(np.stack(series_probs_list, axis=0), axis=0)
-    return study_probs, primary_slice_probs, primary_slice_indices, primary_real_depth
+    return study_probs, per_series_outputs
 
 
 def predict_study(
@@ -284,17 +334,55 @@ def predict_study(
 ) -> dict:
     """Run end-to-end study inference and return the structured JSON-serializable result."""
     loaded_models = models if models is not None else load_ensemble(outputs_dir)
-    volumes_by_series, real_depth_by_series = load_study_series(input_path)
-    study_probs, slice_probs, slice_indices, primary_real_depth = run_study_inference(
+    volumes_by_series, real_depth_by_series, sop_uids_by_series, series_meta = load_study_series(
+        input_path
+    )
+    study_probs, per_series_outputs = run_study_inference(
         loaded_models, volumes_by_series, real_depth_by_series
     )
+
+    sorted_suids = sorted(volumes_by_series.keys())
+    series_results = []
+    for suid in sorted_suids:
+        s_probs, s_slice_probs, s_slice_idxs = per_series_outputs[suid]
+        sop_uids = sop_uids_by_series[suid]
+        slice_sop_uids = [sop_uids[i] for i in s_slice_idxs]
+
+        series_findings = []
+        for idx, name in enumerate(ALL_FINDINGS):
+            prob = float(s_probs[idx])
+            s_scores = [round(float(x), 6) for x in s_slice_probs[:, idx]]
+            best_pos = int(np.argmax(s_scores))
+            series_findings.append({
+                "findingName": name,
+                "probability": round(prob, 4),
+                "sliceScores": s_scores,
+                "sliceIndices": s_slice_idxs,
+                "sliceSopInstanceUids": slice_sop_uids,
+                "peakSliceIndex": int(s_slice_idxs[best_pos]),
+                "peakSopInstanceUid": slice_sop_uids[best_pos],
+            })
+
+        series_results.append({
+            "seriesInstanceUid": suid,
+            "seriesDescription": series_meta[suid]["description"],
+            "plane": series_meta[suid]["plane"],
+            "numSlices": real_depth_by_series[suid],
+            "sopInstanceUids": sop_uids,
+            "findings": series_findings,
+        })
+
+    primary_suid = sorted_suids[0]
+    _, primary_slice_probs, primary_slice_indices = per_series_outputs[primary_suid]
+    primary_sop_uids = sop_uids_by_series[primary_suid]
+    primary_slice_sop_uids = [primary_sop_uids[i] for i in primary_slice_indices]
 
     findings_result = []
     for idx, name in enumerate(ALL_FINDINGS):
         prob = float(study_probs[idx])
-        s_scores = [round(float(x), 6) for x in slice_probs[:, idx]]
+        s_scores = [round(float(x), 6) for x in primary_slice_probs[:, idx]]
         best_pos = int(np.argmax(s_scores))
-        peak_slice = int(slice_indices[best_pos])
+        peak_slice = int(primary_slice_indices[best_pos])
 
         findings_result.append({
             "findingId": f"upload-f{idx}",
@@ -303,15 +391,19 @@ def predict_study(
             "confidenceTier": getConfidenceTier(name, prob),
             "modelReliabilityTier": findingReliability[name]["tier"],
             "peakSliceIndex": peak_slice,
+            "peakSopInstanceUid": primary_slice_sop_uids[best_pos],
             "sliceScores": s_scores,
-            "sliceIndices": slice_indices,
+            "sliceIndices": primary_slice_indices,
+            "sliceSopInstanceUids": primary_slice_sop_uids,
         })
 
     return {
         "success": True,
+        "hasSpatialHeatmap": False,
         "num_series": len(volumes_by_series),
-        "series_uids": sorted(volumes_by_series.keys()),
-        "num_slices": primary_real_depth,
+        "series_uids": sorted_suids,
+        "num_slices": real_depth_by_series[primary_suid],
+        "seriesResults": series_results,
         "findings": findings_result,
         "model": "ResNet-34 5-Fold Ensemble (PyTorch)",
     }
