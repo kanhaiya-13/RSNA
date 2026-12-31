@@ -130,7 +130,7 @@ class KneeClassifier(nn.Module):
 
 # ── Global state ──────────────────────────────────────────────────────────────
 
-MODEL_DIR = Path(os.getenv("MODEL_DIR", str(Path(__file__).parent / "outputs")))
+MODEL_DIR = Path(os.getenv("MODEL_DIR") or os.getenv("OUTPUTS_DIR") or str(Path(__file__).parent / "outputs"))
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 _models: List[nn.Module] = []
